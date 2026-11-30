@@ -59,6 +59,11 @@ extension MessageCell {
 
             progressView.contentInsets = .init(top: 4, left: 4, bottom: 4, right: 4)
             progressView.backgroundColor = appearance.overlayMediaLoaderAppearance.backgroundColor
+            // Narrow (portrait) videos are thinner than "30.74MB / 44.94MB";
+            // shrink the text instead of letting it spill past the bubble.
+            progressLabel.textLabel.adjustsFontSizeToFitWidth = true
+            progressLabel.textLabel.minimumScaleFactor = 0.6
+            progressLabel.textLabel.lineBreakMode = .byClipping
 
             playButton.image = appearance.videoPlayIcon
             timeLabel.backgroundColor = appearance.overlayColor
@@ -89,6 +94,8 @@ extension MessageCell {
             progressView.pin(to: imageView, anchors: [.centerX(), .centerY()])
             pauseButton.pin(to: progressView)
             progressLabel.centerXAnchor.pin(to: centerXAnchor)
+            progressLabel.leadingAnchor.pin(greaterThanOrEqualTo: leadingAnchor, constant: 4)
+            progressLabel.trailingAnchor.pin(lessThanOrEqualTo: trailingAnchor, constant: -4)
             progressLabel.topAnchor.pin(to: progressView.bottomAnchor, constant: 4)
             progressLabel.bottomAnchor.pin(lessThanOrEqualTo: bottomAnchor, constant: -2)
 
