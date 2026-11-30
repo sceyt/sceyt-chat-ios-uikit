@@ -322,6 +322,11 @@ open class AttachmentTransfer: DataProvider, @unchecked Sendable {
                 }
                 self.store.save([attachment], of: message)
                 AttachmentTransferStatusRelay.default.post(attachment, status: attachment.status)
+                if attachment.status == .pauseUploading,
+                   let session = self.dataSession(for: message, forAttachment: attachment) as? TransportDataSession {
+                    // The channel's newer uploads must not wait for it any more.
+                    session.uploadPausedWhileNotRunning(attachment: attachment)
+                }
                 completion?(true)
                 return
             }

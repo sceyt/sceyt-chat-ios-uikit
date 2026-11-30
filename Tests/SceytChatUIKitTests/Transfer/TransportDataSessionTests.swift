@@ -1436,10 +1436,11 @@ final class TransportDataSessionTests: XCTestCase {
         XCTAssertTrue(upload1.wasCancelled)
         XCTAssertTrue(downloadHold.wasCancelled)
 
-        // Late results are dropped, and the slot is free at once.
+        // Late results are dropped, and the slot is free at once for another channel (this one
+        // waits for its interrupted uploads to be retried).
         upload1.open(.success(FileUploadResult(url: "LATE")))
         transport.onUpload = { _, _ in .success(FileUploadResult(url: "AFTER")) }
-        let (_, after, _) = try upload(tid: 3)
+        let after = try upload(tid: 3, channelId: 2, createdAt: Date())
         waitUntil { after.isOver }
         XCTAssertEqual(after.successes, ["AFTER"])
         XCTAssertEqual(running.failures.count, 1)
@@ -2260,5 +2261,171 @@ extension TransportDataSessionTests {
         waitUntil { second.isOver }
 
         XCTAssertEqual(transport.prepared.map(\.operationId), ["upload-5", "upload-5"])
+    }
+}
+
+// MARK: - Queue order by message
+
+extension TransportDataSessionTests {
+
+    /// Starts an upload for a message of `channelId` written at `createdAt`.
+    @discardableResult
+    private func upload(tid: Int64, channelId: ChannelId, createdAt: Date) throws -> Recorder {
+        let attachment = makeAttachment(tid: tid, type: "voice", filePath: try file().path)
+        let message = ChatMessage(id: 0, tid: tid + 1000, channelId: channelId, createdAt: createdAt, attachments: [attachment], user: ChatUser(id: "u"))
+        let taskInfo = SCTDataSessionTaskInfo(transferType: .upload, message: message, attachment: attachment, checksumProvider: ScriptedChecksumProvider())
+        let recorder = Recorder(taskInfo)
+        session.upload(attachment: taskInfo.attachment, taskInfo: taskInfo)
+        return recorder
+    }
+
+    /// The device trace: four photos picked, 1 uploading, 2–4 waiting. The network drops: 1 is
+    /// interrupted, and the slot went to 2, which was still uploading when the reconnect queued 1
+    /// again, so 2 was sent first. An interrupted upload now keeps its channel's turn: the
+    /// channel's newer uploads wait for its retry, which goes first. Another channel keeps going.
+    func testAnInterruptedUploadKeepsItsChannelsTurnUntilItIsRetried() throws {
+        let attempts = Locked([String: Int]())
+        let first = Hold<FileTransferResult<FileUploadResult>>()
+        transport.onUpload = { request, _ in
+            var attempt = 0
+            attempts.mutate { $0[request.operationId, default: 0] += 1; attempt = $0[request.operationId]! }
+            if request.operationId == "upload-10", attempt == 1 {
+                return await first.wait()
+            }
+            return .success(FileUploadResult(url: request.operationId))
+        }
+        let t0 = Date(timeIntervalSince1970: 1_795_000_000)
+        let photo1 = try upload(tid: 10, channelId: 1, createdAt: t0)
+        try upload(tid: 20, channelId: 1, createdAt: t0.addingTimeInterval(1))
+        try upload(tid: 30, channelId: 1, createdAt: t0.addingTimeInterval(2))
+        waitUntil { first.isWaiting }
+
+        first.open(.interrupted(URLError(.notConnectedToInternet)))
+        waitUntil { photo1.isOver }
+        settle()
+        XCTAssertEqual(transport.uploads.map(\.operationId), ["upload-10"],
+                       "The channel's newer uploads wait for the interrupted one")
+
+        try upload(tid: 70, channelId: 2, createdAt: t0)
+        waitUntil { self.transport.uploads.count == 2 }
+
+        // The reconnect resend.
+        try upload(tid: 10, channelId: 1, createdAt: t0)
+        waitUntil { self.transport.uploads.count == 5 }
+
+        XCTAssertEqual(
+            transport.uploads.map(\.operationId),
+            ["upload-10", "upload-70", "upload-10", "upload-20", "upload-30"]
+        )
+    }
+
+    /// A retry that never comes (the message was deleted, or stays failed) holds the channel
+    /// back only until `interruptedUploadHoldTimeout`.
+    func testAnInterruptedUploadHoldsItsChannelOnlyUntilTheTimeout() throws {
+        session.interruptedUploadHoldTimeout = 0.3
+        let attempts = Locked([String: Int]())
+        let first = Hold<FileTransferResult<FileUploadResult>>()
+        transport.onUpload = { request, _ in
+            var attempt = 0
+            attempts.mutate { $0[request.operationId, default: 0] += 1; attempt = $0[request.operationId]! }
+            if request.operationId == "upload-10", attempt == 1 {
+                return await first.wait()
+            }
+            return .success(FileUploadResult(url: request.operationId))
+        }
+        let t0 = Date(timeIntervalSince1970: 1_795_000_000)
+        let photo1 = try upload(tid: 10, channelId: 1, createdAt: t0)
+        try upload(tid: 20, channelId: 1, createdAt: t0.addingTimeInterval(1))
+        waitUntil { first.isWaiting }
+
+        first.open(.interrupted(URLError(.notConnectedToInternet)))
+        waitUntil { photo1.isOver }
+        waitUntil { self.transport.uploads.count == 2 }
+
+        XCTAssertEqual(transport.uploads.map(\.operationId), ["upload-10", "upload-20"])
+    }
+
+    /// The user pauses the interrupted message while it waits for the reconnect: the channel's
+    /// next upload starts.
+    func testPausingTheInterruptedUploadLetsTheNextOneGo() throws {
+        let attempts = Locked([String: Int]())
+        let first = Hold<FileTransferResult<FileUploadResult>>()
+        transport.onUpload = { request, _ in
+            var attempt = 0
+            attempts.mutate { $0[request.operationId, default: 0] += 1; attempt = $0[request.operationId]! }
+            if request.operationId == "upload-10", attempt == 1 {
+                return await first.wait()
+            }
+            return .success(FileUploadResult(url: request.operationId))
+        }
+        let t0 = Date(timeIntervalSince1970: 1_795_000_000)
+        let attachment = makeAttachment(tid: 10, type: "voice", filePath: try file().path)
+        let message = ChatMessage(id: 0, tid: 1010, channelId: 1, createdAt: t0, attachments: [attachment], user: ChatUser(id: "u"))
+        let taskInfo = SCTDataSessionTaskInfo(transferType: .upload, message: message, attachment: attachment, checksumProvider: ScriptedChecksumProvider())
+        let photo1 = Recorder(taskInfo)
+        session.upload(attachment: attachment, taskInfo: taskInfo)
+        try upload(tid: 20, channelId: 1, createdAt: t0.addingTimeInterval(1))
+        waitUntil { first.isWaiting }
+        first.open(.interrupted(URLError(.notConnectedToInternet)))
+        waitUntil { photo1.isOver }
+        settle()
+        XCTAssertEqual(transport.uploads.count, 1)
+
+        session.uploadPausedWhileNotRunning(attachment: attachment)
+
+        waitUntil { self.transport.uploads.count == 2 }
+        XCTAssertEqual(transport.uploads.map(\.operationId), ["upload-10", "upload-20"])
+    }
+
+    /// The network drops (`interruptTransfers`) with 1 uploading and 2 waiting: both are queued
+    /// again on reconnect, 2 first, and 1 still goes first.
+    func testUploadsStoppedByTheNetworkGoBackInTheirOrder() throws {
+        let attempts = Locked([String: Int]())
+        let first = Hold<FileTransferResult<FileUploadResult>>(onCancel: .interrupted(URLError(.cancelled)))
+        transport.onUpload = { request, _ in
+            var attempt = 0
+            attempts.mutate { $0[request.operationId, default: 0] += 1; attempt = $0[request.operationId]! }
+            if request.operationId == "upload-10", attempt == 1 {
+                return await first.wait()
+            }
+            return .success(FileUploadResult(url: request.operationId))
+        }
+        let t0 = Date(timeIntervalSince1970: 1_795_000_000)
+        try upload(tid: 10, channelId: 1, createdAt: t0)
+        try upload(tid: 20, channelId: 1, createdAt: t0.addingTimeInterval(1))
+        waitUntil { first.isWaiting }
+
+        session.interruptTransfers(error: URLError(.networkConnectionLost))
+        first.open(.interrupted(URLError(.networkConnectionLost)))
+        settle()
+
+        // The reconnect resends, newer first.
+        try upload(tid: 20, channelId: 1, createdAt: t0.addingTimeInterval(1))
+        settle()
+        XCTAssertEqual(transport.uploads.map(\.operationId), ["upload-10"], "2 waits for 1")
+        try upload(tid: 10, channelId: 1, createdAt: t0)
+        waitUntil { self.transport.uploads.count == 3 }
+
+        XCTAssertEqual(transport.uploads.map(\.operationId), ["upload-10", "upload-10", "upload-20"])
+    }
+
+    /// A failure that is not an interruption (the file was refused) gives up the turn at once.
+    func testAFailedUploadDoesNotHoldItsChannel() throws {
+        let first = Hold<FileTransferResult<FileUploadResult>>()
+        transport.onUpload = { request, _ in
+            if request.operationId == "upload-10" {
+                return await first.wait()
+            }
+            return .success(FileUploadResult(url: request.operationId))
+        }
+        let t0 = Date(timeIntervalSince1970: 1_795_000_000)
+        try upload(tid: 10, channelId: 1, createdAt: t0)
+        try upload(tid: 20, channelId: 1, createdAt: t0.addingTimeInterval(1))
+        waitUntil { first.isWaiting }
+
+        first.open(.failure(URLError(.badServerResponse)))
+        waitUntil { self.transport.uploads.count == 2 }
+
+        XCTAssertEqual(transport.uploads.map(\.operationId), ["upload-10", "upload-20"])
     }
 }

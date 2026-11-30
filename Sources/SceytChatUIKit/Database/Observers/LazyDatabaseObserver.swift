@@ -612,6 +612,27 @@ open class LazyDatabaseObserver<DTO: NSManagedObject, Item>: NSObject, NSFetched
         false
     }
 
+    /// Orders `dto`, which is being placed, against `element`, a row already in the list.
+    /// The default follows `sortDescriptors`. An override must order every row of the list the
+    /// same way it was placed, or later placements land in the wrong slot. Called on `context`'s queue.
+    open func compareForPlacing(_ dto: DTO, with element: DTO) -> ComparisonResult {
+        for sortDescriptor in sortDescriptors {
+            let result = sortDescriptor.compare(dto, to: element)
+            if result != .orderedSame {
+                return result
+            }
+        }
+        return .orderedSame
+    }
+
+    /// `dto` is about to be placed in the list (fetched, inserted, or placed again after a
+    /// refresh). Called on `context`'s queue.
+    open func willPlace(_ dto: DTO) {}
+
+    /// A shown row was refreshed and has been taken out of `cache`; it is placed again right
+    /// after this. `indexPath` is where it was. Called on `context`'s queue.
+    open func willPlaceAgain(_ dto: DTO, removedAt indexPath: IndexPath, from cache: Cache) {}
+
     @objc
     open func willSaveObjects(notification: Notification) {
         guard isObserverStarted else { return }
@@ -797,32 +818,17 @@ private extension LazyDatabaseObserver {
         in cache: inout Cache,
         changeItems: inout [ChangeItem]
     ) {
-        var sds = sortDescriptors
-        var sort = sds.removeFirst()
         var foundIndex = 0
     exitLoop: for (index, element) in cache[section].enumerated() {
-        var canContinue = false
-        repeat {
-            canContinue = false
-            let compare = sort.compare(dto, to: element)
-            switch compare {
-            case .orderedAscending:
-                foundIndex = index
-                break exitLoop
-            case .orderedDescending:
-                foundIndex = index + 1
-                continue
-            case .orderedSame:
-                if !sds.isEmpty {
-                    sort = sds.removeFirst()
-                    canContinue = true
-                } else {
-                    break exitLoop
-                }
-            }
-        } while(canContinue)
-        sds = sortDescriptors
-        sort = sds.removeFirst()
+        switch compareForPlacing(dto, with: element) {
+        case .orderedAscending:
+            foundIndex = index
+            break exitLoop
+        case .orderedDescending:
+            foundIndex = index + 1
+        case .orderedSame:
+            break exitLoop
+        }
     }
         let item = itemCreator(dto)
         cache[section].insert(dto, at: foundIndex)
@@ -872,6 +878,7 @@ private extension LazyDatabaseObserver {
         for dto in dtos {
             guard readCache({self.mainCaches.mapItems[dto.objectID]}) == nil
             else { continue }
+            willPlace(dto)
             if cache.isEmpty {
                 cache.append([dto])
                 let item = itemCreator(dto)
@@ -995,7 +1002,8 @@ private extension LazyDatabaseObserver {
             }
             var _changeItems = [ChangeItem]()
             var _changeSections = [ChangeSection]()
-            
+
+            willPlaceAgain(dto, removedAt: foundIndexPath, from: cache)
             insert(dtos: [dto], in: &cache, changeItems: &_changeItems, changeSections: &_changeSections)
             
             let item = _changeItems.last!

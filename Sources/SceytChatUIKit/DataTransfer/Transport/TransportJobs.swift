@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import SceytChat
 
 /// Every transfer of one `TransportDataSession`: the jobs, the upload queue and its slots, and
 /// (by rule) each job's `state`, `joined` and `attempt`. One lock guards all of it and
@@ -20,6 +21,21 @@ final class JobBoard: @unchecked Sendable {
         /// The uploads holding a slot, at most `maxConcurrentUploads`.
         var active = [UploadJob]()
         var downloads = [ObjectIdentifier: DownloadJob]()
+        /// Each upload's place in line, by operation, given the first time it is queued and kept
+        /// until it lands: a retry (an offline attempt queued again on reconnect) is the same
+        /// operation and goes back to that place (`UploadCoordinator.queuePosition`).
+        var queueOrder = [String: Int]()
+        var nextQueueOrder = 0
+        /// Per channel, the upload interrupted by the network whose retry the channel's newer
+        /// uploads wait for (`UploadCoordinator.holdChannel`).
+        var channelHolds = [ChannelId: ChannelHold]()
+    }
+
+    struct ChannelHold {
+        let operationId: String
+        /// Its place in line (`queueOrder`): only uploads queued after it wait.
+        let place: Int
+        let until: Date
     }
 
     private let lock = NSLock()

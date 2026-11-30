@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import SceytChat
 import UniformTypeIdentifiers
 
 /// Runs the session's uploads: the slot queue, each attempt, its result, and pause / resume /
@@ -68,12 +69,25 @@ final class UploadCoordinator: Sendable {
     func enqueue(_ job: UploadJob) {
         let slots = max(1, maxConcurrentUploads)
         let queued: (depth: Int, holders: String)? = board.withState { jobs in
-            guard jobs.active.count >= slots else {
+            if jobs.queueOrder[job.operationId] == nil {
+                jobs.nextQueueOrder += 1
+                jobs.queueOrder[job.operationId] = jobs.nextQueueOrder
+            }
+            let channelId = job.taskInfo.message.channelId
+            if jobs.channelHolds[channelId]?.operationId == job.operationId {
+                // The retry the channel waited for: it takes its turn now.
+                jobs.channelHolds[channelId] = nil
+            }
+            guard jobs.active.count >= slots || Self.isHeldBack(job, jobs: jobs, now: Date()) else {
                 jobs.active.append(job)
                 return nil
             }
-            jobs.waiting.append(job)
-            return (jobs.waiting.count, jobs.active.map(\.operationId).joined(separator: ","))
+            // A message is sent when its upload lands, so the queue order is the send order. An
+            // upload queued again (an offline attempt retried on reconnect) goes ahead of the
+            // newer messages of its channel still waiting; other channels keep their place.
+            let position = Self.queuePosition(of: job, in: jobs.waiting, order: jobs.queueOrder)
+            jobs.waiting.insert(job, at: position)
+            return (position + 1, jobs.active.map(\.operationId).joined(separator: ","))
         }
         reportQueue()
         if let queued {
@@ -83,16 +97,124 @@ final class UploadCoordinator: Sendable {
         begin(job)
     }
 
+    /// Where `job` joins `waiting`: before the first upload of its channel queued after it was
+    /// first queued, at the end when there is none. Other channels keep their place.
+    ///
+    /// The place comes from `order` (given on the first queueing, kept for retries), not from
+    /// `createdAt`: an ack moves the unsent messages after it to the server's time
+    /// (`MessageDTO.carryUnsentFollowers`), so `createdAt` can put an older message after a newer
+    /// one.
+    static func queuePosition(of job: UploadJob, in waiting: [UploadJob], order: [String: Int]) -> Int {
+        let message = job.taskInfo.message
+        guard let place = order[job.operationId] else { return waiting.count }
+        return waiting.firstIndex { other in
+            let otherMessage = other.taskInfo.message
+            guard otherMessage.channelId == message.channelId,
+                  other.operationId != job.operationId,
+                  let otherPlace = order[other.operationId]
+            else { return false }
+            return otherPlace > place
+        } ?? waiting.count
+    }
+
+    /// Whether `job` waits for an older upload of its channel that was interrupted by the network
+    /// and is to be retried (`holdChannel`). Called inside a board step.
+    static func isHeldBack(_ job: UploadJob, jobs: JobBoard.Jobs, now: Date) -> Bool {
+        guard let hold = jobs.channelHolds[job.taskInfo.message.channelId],
+              hold.operationId != job.operationId,
+              now < hold.until
+        else { return false }
+        return (jobs.queueOrder[job.operationId] ?? .max) > hold.place
+    }
+
+    /// Takes the first waiting upload that is not held back into a free slot. Called inside a
+    /// board step.
+    private static func takeNext(_ jobs: inout JobBoard.Jobs, slots: Int) -> UploadJob? {
+        guard jobs.active.count < slots else { return nil }
+        let now = Date()
+        guard let index = jobs.waiting.firstIndex(where: { !isHeldBack($0, jobs: jobs, now: now) }) else { return nil }
+        let next = jobs.waiting.remove(at: index)
+        jobs.active.append(next)
+        return next
+    }
+
+    /// `job` was interrupted by the network and keeps its work for a retry: its channel's newer
+    /// uploads wait for that retry instead of taking the slot, or one of them lands (and is sent)
+    /// first. Must run before the job gives up its slot. The hold ends when the retry is queued
+    /// (`enqueue`) or after `interruptedUploadHoldTimeout`.
+    func holdChannel(for job: UploadJob) {
+        let timeout = session.interruptedUploadHoldTimeout
+        let held: Bool = board.withState { jobs in Self.hold(&jobs, for: job, timeout: timeout) }
+        guard held else { return }
+        let channelId = job.taskInfo.message.channelId
+        logger.debug("[Transfer] \(job.taskInfo.logTag) upload interrupted: the channel's newer uploads wait for its retry\(timeout.map { " (at most \(Int($0)) s)" } ?? "")")
+        if let timeout {
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak session = self.session] in
+                session?.uploads.endHold(channelId: channelId, operationId: job.operationId)
+            }
+        }
+    }
+
+    /// Makes `job` hold its channel, unless an upload of the channel queued before it already
+    /// does. Called inside a board step. Returns whether `job` holds it now.
+    @discardableResult
+    static func hold(_ jobs: inout JobBoard.Jobs, for job: UploadJob, timeout: TimeInterval?) -> Bool {
+        let channelId = job.taskInfo.message.channelId
+        guard let place = jobs.queueOrder[job.operationId] else { return false }
+        if let current = jobs.channelHolds[channelId],
+           current.operationId != job.operationId,
+           current.place < place,
+           Date() < current.until {
+            return false
+        }
+        let until = timeout.map { Date().addingTimeInterval($0) } ?? .distantFuture
+        jobs.channelHolds[channelId] = .init(operationId: job.operationId, place: place, until: until)
+        return true
+    }
+
+    /// The user paused or cancelled `operationId`: the channel's uploads stop waiting for it.
+    func releaseHold(operationId: String) {
+        let released: Bool = board.withState { jobs in
+            let held = jobs.channelHolds.filter { $0.value.operationId == operationId }.map(\.key)
+            held.forEach { jobs.channelHolds[$0] = nil }
+            return !held.isEmpty
+        }
+        guard released else { return }
+        logger.debug("[Transfer] xfer=\(operationId) upload paused or cancelled: the channel's uploads stop waiting for it")
+        fillSlots()
+    }
+
+    /// The hold of `operationId` ran out without a retry: the channel's uploads go on.
+    private func endHold(channelId: ChannelId, operationId: String) {
+        let ended: Bool = board.withState { jobs in
+            guard let hold = jobs.channelHolds[channelId],
+                  hold.operationId == operationId,
+                  Date() >= hold.until
+            else { return false }
+            jobs.channelHolds[channelId] = nil
+            return true
+        }
+        guard ended else { return }
+        logger.debug("[Transfer] upload hold of \(operationId) ended without a retry, the channel's uploads go on")
+        fillSlots()
+    }
+
+    /// Starts waiting uploads while slots are free.
+    private func fillSlots() {
+        let slots = max(1, maxConcurrentUploads)
+        while let next = board.withState({ jobs in Self.takeNext(&jobs, slots: slots) }) {
+            reportQueue()
+            begin(next)
+        }
+    }
+
     /// Gives up the slot `job` holds and starts the next waiting upload.
     func releaseSlot(of job: UploadJob) {
         let slots = max(1, maxConcurrentUploads)
         let released: (held: Bool, next: UploadJob?) = board.withState { jobs in
             guard jobs.active.contains(where: { $0 === job }) else { return (false, nil) }
             jobs.active.removeAll { $0 === job }
-            guard jobs.active.count < slots, !jobs.waiting.isEmpty else { return (true, nil) }
-            let next = jobs.waiting.removeFirst()
-            jobs.active.append(next)
-            return (true, next)
+            return (true, Self.takeNext(&jobs, slots: slots))
         }
         guard released.held else { return }
         reportQueue()
@@ -225,6 +347,9 @@ final class UploadCoordinator: Sendable {
             if case .failed(let error, let interrupted) = step {
                 // The staged file stays: the next attempt sends it again.
                 logger.debug("[Transfer] \(tag) upload attempt=\(attempt) preparing -> finished (\(interrupted ? "interrupted" : "failure")): the video's preview was not sent \(TransferLog.describe(error))")
+                if interrupted, isCurrent(job, attempt: attempt) {
+                    holdChannel(for: job)
+                }
                 finish(job, attempt: attempt)
                 report(tasks(of: job), .failure(error), interrupted: interrupted)
                 return
@@ -430,6 +555,10 @@ final class UploadCoordinator: Sendable {
         request: FileUploadRequest
     ) {
         guard ends(job, attempt: attempt, with: result) else { return }
+        if case .interrupted = result {
+            // Before `finish` gives up the slot, so no newer upload of the channel takes it.
+            holdChannel(for: job)
+        }
         finish(job, attempt: attempt)
         let tag = job.taskInfo.logTag
         // Failures are reported at the end, once, by `AttachmentTransfer`: debug here.
@@ -513,6 +642,8 @@ final class UploadCoordinator: Sendable {
             adopt(prepared.file, job: job, tasks: live)
         }
         staging.discard(operationId: job.operationId)
+        // Landed: a later upload of this operation is a new one, with a new place in line.
+        board.withState { jobs in jobs.queueOrder[job.operationId] = nil }
         logger.debug("[Transfer] \(tag) upload attempt=\(attempt) uploading -> finished (success) ref=\(TransferLog.redact(uploaded.url))")
         report(live, .successURI(uploaded.url))
     }

@@ -86,6 +86,14 @@ open class TransportDataSession: NSObject, SCTDataSession, @unchecked Sendable {
     /// the limit keeps a preparation that ignores cancellation from holding it back for good.
     var attemptHandoverTimeout: TimeInterval = 10
 
+    /// A channel's uploads run one after another: the next starts once the one before it has
+    /// landed, failed, or been paused or cancelled by the user. One interrupted by the network is
+    /// none of these: it is retried on reconnect, and the channel's newer uploads wait for that
+    /// retry, or one of them would land (and be sent) first. Other channels are not held.
+    /// `nil` (the default) waits for the retry, a pause or a cancel; a value also ends the wait
+    /// after that long.
+    var interruptedUploadHoldTimeout: TimeInterval?
+
     /// How many uploads run at once; the rest wait in order. One by default: a message is
     /// sent when its upload lands, so parallel uploads can send messages out of the order
     /// they were written in (a small photo overtaking an earlier video). Raise it where
@@ -354,11 +362,19 @@ open class TransportDataSession: NSObject, SCTDataSession, @unchecked Sendable {
         downloads.start(job)
     }
 
+    /// The user paused the upload of `attachment` while it was not running (waiting in the queue
+    /// or for a reconnect): its channel's newer uploads stop waiting for it.
+    open func uploadPausedWhileNotRunning(attachment: ChatMessage.Attachment) {
+        guard attachment.tid != 0 else { return }
+        uploads.releaseHold(operationId: uploadOperationId(for: attachment))
+    }
+
     /// Abandons the uploads of `attachments`, running or only saved by the provider (after a
     /// relaunch nothing runs, but a remote multipart upload may still be open).
     open func cancel(attachments: [ChatMessage.Attachment]) {
         for attachment in attachments where attachment.tid != 0 {
             let job = board.withState { jobs in jobs.uploads.values.first { $0.attachment.tid == attachment.tid } }
+            uploads.releaseHold(operationId: uploadOperationId(for: attachment))
             if let job {
                 logger.info("[Transfer] \(job.taskInfo.logTag) upload attempt=\(attempt(of: job)) abandoned by cancel(attachments:) \(attachment.transferLogDescription)")
                 uploads.cancel(job)
@@ -383,7 +399,16 @@ open class TransportDataSession: NSObject, SCTDataSession, @unchecked Sendable {
             let downloadJobs = Array(jobs.downloads.values)
             uploadJobs.forEach { $0.state = .finished }
             downloadJobs.forEach { $0.state = .finished }
-            jobs = JobBoard.Jobs()
+            // Places in line survive: every upload stopped here is queued again on reconnect
+            // and goes back to its place. Each channel waits for its oldest stopped upload.
+            var kept = JobBoard.Jobs()
+            kept.queueOrder = jobs.queueOrder
+            kept.nextQueueOrder = jobs.nextQueueOrder
+            kept.channelHolds = jobs.channelHolds
+            for job in uploadJobs {
+                UploadCoordinator.hold(&kept, for: job, timeout: interruptedUploadHoldTimeout)
+            }
+            jobs = kept
             return (uploadJobs, downloadJobs)
         }
         logger.warn("[Transfer] interrupting \(uploadJobs.count) upload(s) and \(downloadJobs.count) download(s): \(TransferLog.describe(error))")

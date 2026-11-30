@@ -135,6 +135,24 @@ final class LazyMessagesObserverListRuleTests: XCTestCase {
         }
     }
 
+    func test_tailOffset_countsTheWholeList_notTheLoadedWindow() {
+        // The window shows only part of the list. Sending restarts the observer on the whole
+        // list at this offset; counted inside the window it stopped short of the newest rows.
+        observer.update(predicate: observer.defaultFetchPredicate.and(predicate: .init(format: "id <= 2")))
+
+        // Off the main thread the count runs on the observer's context (the test database);
+        // on main it would use the shared app database. `perform`, not `performAndWait`, which
+        // runs the block on the calling (main) thread.
+        var offset = -1
+        let counted = expectation(description: "counted")
+        context.perform {
+            offset = self.observer.calculateMessageFetchOffset(fetchLimit: 2)
+            counted.fulfill()
+        }
+        wait(for: [counted], timeout: defaultWaitTimeout)
+        XCTAssertEqual(offset, 2, "The last two of four rows start at offset 2")
+    }
+
     // MARK: - Helpers
 
     private func message(_ id: MessageId, in ctx: NSManagedObjectContext) -> MessageDTO {

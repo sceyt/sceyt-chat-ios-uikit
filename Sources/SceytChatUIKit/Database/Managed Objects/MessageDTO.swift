@@ -149,11 +149,47 @@ public class MessageDTO: NSManagedObject {
         abs(now.timeIntervalSince(date)) < freshLocalStampWindow
     }
 
+    /// This outgoing message was just acked and moved from the phone's time `from` to the
+    /// server's time `to`. The user's messages still unsent after it (pending or failed, written
+    /// after it in the same list) keep the phone's time, so with the phone behind the server they
+    /// would now sort above it, and a chat opened again shows 3, 4 pending above 1, 2 sent. They
+    /// move just after it, in their order, never back; each takes the server's time on its own ack.
+    /// The open chat list keeps its own order meanwhile (`LazyMessagesObserver.willPlaceAgain`).
+    func carryUnsentFollowers(channelId: Int64, from: Date, to: Date, threadParentId: Int64?) {
+        guard to > from, let context = managedObjectContext else { return }
+        let request = MessageDTO.fetchRequest()
+        request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            NSPredicate(format: "SELF != %@", self),
+            NSPredicate(format: "channelId == %lld", channelId),
+            NSPredicate(format: "incoming == false"),
+            threadParentId.map { NSPredicate(format: "repliedInThread == true AND parent.id == %lld", $0) }
+                ?? NSPredicate(format: "repliedInThread == false"),
+            NSPredicate(format: "id == 0"),
+            NSPredicate(format: "deliveryStatus IN %@", [
+                MessageDeliveryStatus.pending.rawValue,
+                MessageDeliveryStatus.failed.rawValue
+            ].map { NSNumber(value: Int16($0)) }),
+            NSPredicate(format: "createdAt > %@", from as NSDate)
+        ])
+        request.sortDescriptors = [.init(keyPath: \MessageDTO.createdAt, ascending: true)]
+        guard let followers = try? context.fetch(request), !followers.isEmpty else { return }
+        var previous = to
+        for follower in followers {
+            let next = max(follower.createdAt.bridgeDate, previous.addingTimeInterval(0.001))
+            if next != follower.createdAt.bridgeDate {
+                follower.createdAt = next.bridgeDate
+            }
+            previous = next
+        }
+    }
+
     public func map(_ map: Message) -> MessageDTO {
         // Read before `deliveryStatus` is updated below: still pending or failed means the server
         // has never confirmed this row, so this write is its ack.
         let isUnconfirmed = deliveryStatus == MessageDeliveryStatus.pending.rawValue
             || deliveryStatus == MessageDeliveryStatus.failed.rawValue
+        // The row's own channel: the ack's `channelId` can be unset and is written over it below.
+        let rowChannelId = channelId != 0 ? channelId : Int64(map.channelId)
         tid = (map.incoming || map.tid == 0) ? Int64(map.id) : Int64(map.tid)
         channelId = Int64(map.channelId)
         type = map.type
@@ -182,7 +218,16 @@ public class MessageDTO: NSManagedObject {
             //   (`ChatMessage.builder`) keeps the server id but is dated when it was built, and
             //   must not move the message. Rows stored with the phone's time before this fix are
             //   old, so the next server write of them still corrects them.
+            let localCreatedAt = createdAt.bridgeDate
             createdAt = map.createdAt.bridgeDate
+            if isUnconfirmed && !map.incoming {
+                carryUnsentFollowers(
+                    channelId: rowChannelId,
+                    from: localCreatedAt,
+                    to: map.createdAt,
+                    threadParentId: map.repliedInThread ? Int64(map.parent?.id ?? 0) : nil
+                )
+            }
         }
         updatedAt = map.updatedAt?.bridgeDate
         autoDeleteAt = map.autoDeleteAt?.bridgeDate

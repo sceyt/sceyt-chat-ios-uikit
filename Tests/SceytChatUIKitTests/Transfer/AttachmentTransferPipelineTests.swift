@@ -450,6 +450,28 @@ final class AttachmentTransferPipelineTests: XCTestCase {
         XCTAssertEqual(attachment.status, .done)
     }
 
+    /// Review finding: `ChannelMessageSender` ignores the early "already transferring" answer
+    /// and waits for the joined upload's outcome. That outcome must come when the joined upload
+    /// is cancelled too, or the send (and `SyncService`'s count of resends) never completes.
+    func testACallerJoiningAnUploadHearsItsEndWhenItIsCancelled() throws {
+        transport.onUpload = { _ in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            return .interrupted(CancellationError())
+        }
+        let attachment = makeAttachment(tid: 63, filePath: try file().path)
+        let message = makeMessage([attachment])
+        let calls = CallLog()
+        transfer.uploadMessageAttachments(message: message, attachments: [attachment]) { _, error in calls.record("owner", error) }
+        XCTAssertTrue(waitUntil { self.transport.uploads.count == 1 })
+        transfer.uploadMessageAttachments(message: message, attachments: [attachment]) { _, error in calls.record("joiner", error) }
+        XCTAssertTrue(waitUntil { calls.count("joiner") == 1 }, "told at once that it is already uploading")
+
+        transfer.taskFor(message: message, attachment: attachment)?.cancel()
+
+        XCTAssertTrue(waitUntil { calls.count("owner") == 1 && calls.count("joiner") == 2 },
+                      "the joiner hears the cancel as well: \(calls.names)")
+    }
+
     // MARK: - Cancel, pause, interruption (finding #6)
 
     /// The statuses `SyncService.resendPendingMessage` skips: a message with such an

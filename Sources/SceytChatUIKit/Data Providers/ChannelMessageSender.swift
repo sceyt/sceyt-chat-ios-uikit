@@ -42,11 +42,25 @@ open class ChannelMessageSender: DataProvider {
     public required init(channelId: ChannelId,
                          threadMessageId: MessageId? = nil ) {
         self.channelId = channelId
-        self.channelOperator = .init(channelId: channelId)
+        self.channelOperator = Self.makeChannelOperator(channelId: channelId)
         self.threadMessageId = threadMessageId
         super.init()
     }
     
+    /// The upload joined one already running for the same file: the transfer says so at once and
+    /// calls again with that upload's outcome. Acting on the first answer ended the send (and its
+    /// place in the channel's send order) while the second one still sent the message.
+    static func isEarlyJoinAnswer(_ error: Error?) -> Bool {
+        if case .alreadyTransferring? = error as? AttachmentTransferError { return true }
+        return false
+    }
+
+    /// The operator this sender sends through. A seam for tests, which answer sends without a
+    /// server.
+    open class func makeChannelOperator(channelId: ChannelId) -> ChannelOperator {
+        ChannelOperator(channelId: channelId)
+    }
+
     open func sendMessage(
         _ message: Message,
         storeBeforeSend: Bool = true,
@@ -54,6 +68,28 @@ open class ChannelMessageSender: DataProvider {
     ) {
         
         logger.info("Prepare send message with tid \(message.tid)")
+        let orderTid = Int64(message.tid)
+        // One send per message at a time: a reconnect resend of this message joins this send
+        // instead of uploading and sending it a second time (see `resendMessage`).
+        let pipelineToken: UUID?
+        if orderTid == 0 {
+            pipelineToken = nil
+        } else {
+            guard let token = Self.beginResend(tid: orderTid, channelId: channelId, completion: completion) else {
+                logger.info("Send of tid \(orderTid) joins the send of it already running")
+                return
+            }
+            pipelineToken = token
+        }
+        let channelId = self.channelId
+        /// Ends this send: tells its callers, and any resend that joined it.
+        let finish: (Error?) -> Void = { error in
+            if let pipelineToken {
+                Self.endResend(tid: orderTid, channelId: channelId, token: pipelineToken).forEach { $0?(error) }
+            } else {
+                completion?(error)
+            }
+        }
         func store(completion: @escaping () -> Void) {
             if storeBeforeSend {
                 messageProvider.storePending(message: message) { _ in
@@ -88,7 +124,7 @@ open class ChannelMessageSender: DataProvider {
                         $0.deleteMessage(tid: Int64(message.tid))
                     }
                 }
-                completion?(error)
+                finish(error)
                 return
             }
             logger.info("message with tid \(sentMessage.tid) id: \(sentMessage.id) sent successfully")
@@ -129,7 +165,7 @@ open class ChannelMessageSender: DataProvider {
             }) { dbError in
                 logger.info("[SendAck] tid \(sendAckTid) database.write completion, error: \(String(describing: dbError))")
                 flushOnce.fire(nil)
-                completion?(error ?? dbError)
+                finish(error ?? dbError)
             }
         }
         
@@ -139,7 +175,7 @@ open class ChannelMessageSender: DataProvider {
                 logger.info("The message has no attachments. Sending message with tid \(message.tid)")
                 guard let message = self.willSend(message)
                 else {
-                    completion?(nil)
+                    finish(nil)
                     return
                 }
                 Self.beginSend(tid: Int64(message.tid))
@@ -151,23 +187,24 @@ open class ChannelMessageSender: DataProvider {
                  logger.info("The message has attachments. will send message with tid \(message.tid) after upload")
                 self.uploadAttachmentsIfNeeded(message: chatMessage)
                 { message, error in
+                    if Self.isEarlyJoinAnswer(error) { return }
                     if error == nil, let message {
                          logger.info("Message attachments uploaded successfully. will send message with tid \(message.tid)")
                         let sendableMessage = message.builder.build()
                         guard let sendableMessage = self.willSend(sendableMessage)
                         else {
-                             logger.info("Message with tid \(message.tid) build failed can't send message")
-                            completion?(nil)
+                            logger.info("Message with tid \(message.tid) build failed can't send message")
+                            finish(nil)
                             return
                         }
-                         logger.info("Send message with tid \(message.tid)")
+                        logger.info("Send message with tid \(message.tid)")
                         Self.beginSend(tid: Int64(sendableMessage.tid))
                         self.sendMessageWithRetry(sendableMessage)
                         { sentMessage, error in
                             handleAck(sentMessage: sentMessage, error: error)
                         }
                     } else {
-                        completion?(error)
+                        finish(error)
                     }
                 }
             }
@@ -192,15 +229,16 @@ open class ChannelMessageSender: DataProvider {
         if traceTid == 0 {
             finish = { completion?($0) }
         } else {
-            guard let token = Self.beginResend(tid: traceTid, completion: completion) else {
+            guard let token = Self.beginResend(tid: traceTid, channelId: channelId, completion: completion) else {
                 logger.info("Resend of tid \(chatMessage.tid) already in flight, waiting for it")
                 return
             }
             finish = { error in
-                Self.endResend(tid: traceTid, token: token).forEach { $0?(error) }
+                Self.endResend(tid: traceTid, channelId: self.channelId, token: token).forEach { $0?(error) }
             }
         }
         uploadAttachmentsIfNeeded(message: chatMessage) { message, error in
+            if Self.isEarlyJoinAnswer(error) { return }
             if error == nil, let message {
                 let sendableMessage = message.builder.build()
                 guard let sendableMessage = self.willResend(sendableMessage)
@@ -846,32 +884,40 @@ public extension ChannelMessageSender {
     /// message from being resent for the rest of the session. Long enough to cover the upload.
     public static var inFlightResendStaleInterval: TimeInterval = 300
 
-    nonisolated(unsafe) private static var inFlightResends = [Int64: InFlightResend]()
+    /// A message is one tid in one channel: a share sends one tid to several channels.
+    struct SendKey: Hashable {
+        let channelId: ChannelId
+        let tid: Int64
+    }
+
+    nonisolated(unsafe) private static var inFlightResends = [SendKey: InFlightResend]()
 
     /// Registers `completion` for a resend of `tid`. Returns the token the caller ends the resend
     /// with, or nil when a resend is already running and will call `completion` when it ends.
-    static func beginResend(tid: Int64, completion: ((Error?) -> Void)?, now: Date = Date()) -> UUID? {
+    static func beginResend(tid: Int64, channelId: ChannelId = 0, completion: ((Error?) -> Void)?, now: Date = Date()) -> UUID? {
+        let key = SendKey(channelId: channelId, tid: tid)
         inFlightLock.lock()
         defer { inFlightLock.unlock() }
-        if var existing = inFlightResends[tid],
+        if var existing = inFlightResends[key],
            now.timeIntervalSince(existing.startedAt) <= inFlightResendStaleInterval {
             existing.waiters.append(completion)
-            inFlightResends[tid] = existing
+            inFlightResends[key] = existing
             return nil
         }
         // A stale resend's callers are carried over, so they still hear how the message ends.
         let token = UUID()
-        let carried = inFlightResends[tid]?.waiters ?? []
-        inFlightResends[tid] = InFlightResend(token: token, waiters: carried + [completion], startedAt: now)
+        let carried = inFlightResends[key]?.waiters ?? []
+        inFlightResends[key] = InFlightResend(token: token, waiters: carried + [completion], startedAt: now)
         return token
     }
 
     /// Ends the resend `token` started and returns the callers to notify. Empty when a newer resend
     /// has replaced it, or when it was already ended.
-    static func endResend(tid: Int64, token: UUID) -> [((Error?) -> Void)?] {
+    static func endResend(tid: Int64, channelId: ChannelId = 0, token: UUID) -> [((Error?) -> Void)?] {
+        let key = SendKey(channelId: channelId, tid: tid)
         inFlightLock.lock()
         defer { inFlightLock.unlock() }
-        guard inFlightResends[tid]?.token == token else { return [] }
-        return inFlightResends.removeValue(forKey: tid)?.waiters ?? []
+        guard inFlightResends[key]?.token == token else { return [] }
+        return inFlightResends.removeValue(forKey: key)?.waiters ?? []
     }
 }

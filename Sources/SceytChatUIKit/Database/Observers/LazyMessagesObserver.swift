@@ -111,6 +111,99 @@ open class LazyMessagesObserver: LazyDatabaseObserver<MessageDTO, ChatMessage> {
         !defaultFetchPredicate.evaluate(with: dto)
     }
 
+    // MARK: - Send order while the list is open
+
+    /// Where a row sits in the list: `createdAt`, then `id` (the list's sort descriptors).
+    struct PlaceKey: Comparable {
+        let createdAt: Date
+        let id: Int64
+
+        init(createdAt: Date, id: Int64) {
+            self.createdAt = createdAt
+            self.id = id
+        }
+
+        init(_ dto: MessageDTO) {
+            self.init(createdAt: dto.createdAt.bridgeDate, id: dto.id)
+        }
+
+        static func < (lhs: PlaceKey, rhs: PlaceKey) -> Bool {
+            lhs.createdAt != rhs.createdAt ? lhs.createdAt < rhs.createdAt : lhs.id < rhs.id
+        }
+    }
+
+    private let placeLock = NSLock()
+    /// The key each shown row was placed with.
+    private var placedKeys = [NSManagedObjectID: PlaceKey]()
+    /// Own messages that keep the place they had before the server stamped them. Lives as long
+    /// as this observer, so only while the channel is open; the database keeps the server's
+    /// time, and a list opened again shows the server's order.
+    private var keptKeys = [NSManagedObjectID: PlaceKey]()
+
+    private func placingKey(_ dto: MessageDTO) -> PlaceKey {
+        keptKeys[dto.objectID] ?? PlaceKey(dto)
+    }
+
+    private func shownKey(_ dto: MessageDTO) -> PlaceKey {
+        placedKeys[dto.objectID] ?? placingKey(dto)
+    }
+
+    /// Rows in the list are compared by the key they were placed with: a refresh can change
+    /// several rows in one save, and a row still waiting for its turn must not be compared by
+    /// its new values while it sits at its old place.
+    open override func compareForPlacing(_ dto: MessageDTO, with element: MessageDTO) -> ComparisonResult {
+        placeLock.lock()
+        defer { placeLock.unlock() }
+        let lhs = placingKey(dto)
+        let rhs = shownKey(element)
+        if lhs < rhs { return .orderedAscending }
+        if rhs < lhs { return .orderedDescending }
+        return .orderedSame
+    }
+
+    open override func willPlace(_ dto: MessageDTO) {
+        placeLock.lock()
+        defer { placeLock.unlock() }
+        placedKeys[dto.objectID] = placingKey(dto)
+    }
+
+    /// The user's messages stay in the order they were sent while the channel is open. Media is
+    /// stamped by the server only once its upload lands, so a text sent after it is often
+    /// stamped first; moving the media below that text is the server's order, shown the next
+    /// time the channel is opened. An own row whose new time would take it past another own
+    /// message keeps its place instead. A move past other people's messages only is kept: that
+    /// is the server correcting this phone's clock.
+    open override func willPlaceAgain(_ dto: MessageDTO, removedAt indexPath: IndexPath, from cache: Cache) {
+        guard !dto.incoming else { return }
+        placeLock.lock()
+        defer { placeLock.unlock() }
+        let objectID = dto.objectID
+        guard keptKeys[objectID] == nil,
+              let placed = placedKeys[objectID]
+        else { return }
+        let new = PlaceKey(dto)
+        guard new != placed else { return }
+
+        let rows = Array(cache.joined())
+        var index = cache.prefix(indexPath.section).reduce(0) { $0 + $1.count } + indexPath.row
+        var passesOwnMessage = false
+        if placed < new {
+            while index < rows.count, shownKey(rows[index]) < new {
+                if !rows[index].incoming { passesOwnMessage = true; break }
+                index += 1
+            }
+        } else {
+            index -= 1
+            while index >= 0, new < shownKey(rows[index]) {
+                if !rows[index].incoming { passesOwnMessage = true; break }
+                index -= 1
+            }
+        }
+        if passesOwnMessage {
+            keptKeys[objectID] = placed
+        }
+    }
+
     open func startObserver(
         initialMessageId: MessageId,
         lastMessageId: MessageId,
@@ -429,7 +522,9 @@ open class LazyMessagesObserver: LazyDatabaseObserver<MessageDTO, ChatMessage> {
         fetchLimit: UInt = ChannelViewModel.messagesFetchLimit) -> Int {
             var fetchOffset: Int
             if messageId == 0 {
-                fetchOffset = totalCountOfItems() - Int(fetchLimit)
+                // Counted on the whole list: callers restart on `defaultFetchPredicate`. Counted
+                // inside the loaded window, the restart stopped short of the newest rows.
+                fetchOffset = totalCountOfItems(predicate: defaultFetchPredicate) - Int(fetchLimit)
             } else {
                 let beforePredicate = defaultFetchPredicate
                     .and(predicate: .init(format: "id < %lld", messageId))

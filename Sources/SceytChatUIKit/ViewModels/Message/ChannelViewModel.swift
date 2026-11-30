@@ -1793,6 +1793,18 @@ open class ChannelViewModel: NSObject, ChatClientDelegate, ChannelDelegate, Unre
         return builder
     }
 
+    /// Whether the loaded list lacks the channel's last message, so a send must first reload
+    /// the tail. Not "is it the bottom row": while the channel is open the user's own messages
+    /// keep their send order, so the newest message on the server can sit above them.
+    private var isMissingLastMessage: Bool {
+        guard messageObserver.lastItem != nil,
+              let lastMessage = channel.lastMessage
+        else { return false }
+        return messageObserver.indexPath { item in
+            lastMessage.id != 0 ? item.id == lastMessage.id : item.tid == lastMessage.tid
+        } == nil
+    }
+
     open func createAndSendUserMessage(_ userMessage: UserSendMessage) {
         if isTyping {
             isTyping = false
@@ -1801,9 +1813,7 @@ open class ChannelViewModel: NSObject, ChatClientDelegate, ChannelDelegate, Unre
         scrollToMessageIdIfSearching = 0
         pendingReplyJumpMessageId = 0
         bumpNavigationGeneration(reason: "send")
-        if let lastCacheItem = messageObserver.lastItem,
-            let lastMessageItem = channel.lastMessage,
-            lastCacheItem.id != lastMessageItem.id {
+        if isMissingLastMessage {
             let offset = messageObserver.calculateMessageFetchOffset()
             messageObserver.restartObserver(fetchPredicate: messageObserver.defaultFetchPredicate, offset: offset)
         } else {
@@ -1914,9 +1924,7 @@ open class ChannelViewModel: NSObject, ChatClientDelegate, ChannelDelegate, Unre
         bumpNavigationGeneration(reason: "send")
 
         // Ensure observer is up to date
-        if let lastCacheItem = messageObserver.lastItem,
-            let lastMessageItem = channel.lastMessage,
-            lastCacheItem.id != lastMessageItem.id {
+        if isMissingLastMessage {
             let offset = messageObserver.calculateMessageFetchOffset()
             messageObserver.restartObserver(fetchPredicate: messageObserver.defaultFetchPredicate, offset: offset)
         } else {

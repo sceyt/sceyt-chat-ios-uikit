@@ -261,6 +261,11 @@ public final class SyncService: NSObject {
         }
     }
 
+    /// A message with a paused attachment is not resent until the user resumes it.
+    static func isPaused(_ message: ChatMessage) -> Bool {
+        message.attachments?.contains(where: { $0.status == .pauseDownloading || $0.status == .pauseUploading }) == true
+    }
+
     public class func resendPendingMessage() {
         guard Bundle.isMainApp else {
             logger.verbose("SyncService: resendPendingMessage skipped - running in app extension")
@@ -275,9 +280,7 @@ public final class SyncService: NSObject {
 
                 // Count total messages to resend
                 let totalMessagesToResend = groupByChannel.values.reduce(0) { count, channelMessages in
-                    count + channelMessages.filter { message in
-                        message.attachments?.contains(where: { $0.status == .pauseDownloading || $0.status == .pauseUploading }) != true
-                    }.count
+                    count + channelMessages.filter { !isPaused($0) }.count
                 }
 
                 guard totalMessagesToResend > 0 else {
@@ -296,7 +299,7 @@ public final class SyncService: NSObject {
                     let provider = Components.channelMessageProvider.init(channelId: item.key)
                     let sorted = item.value.sorted(by: { $0.createdAt < $1.createdAt })
                     sorted.forEach { message in
-                        if message.attachments?.contains(where: { $0.status == .pauseDownloading || $0.status == .pauseUploading }) == true {
+                        if isPaused(message) {
                             logger.verbose("SyncService: makeMessageResendOperations DO NOT RESEND (has paused attachment) message: tid \(message.tid), body \(message.body)")
                             return
                         }
