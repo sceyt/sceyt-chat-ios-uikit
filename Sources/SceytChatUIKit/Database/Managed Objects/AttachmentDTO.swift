@@ -91,6 +91,25 @@ public class AttachmentDTO: NSManagedObject {
         return fetch(request: request, context: context).first
     }
     
+    /// The full path of a file on disk that another row of the object at `url` points to, if any.
+    static func existingLocalFile(
+        ofObjectAt url: String,
+        excluding row: AttachmentDTO,
+        context: NSManagedObjectContext
+    ) -> String? {
+        let request = fetchRequest()
+        request.sortDescriptor = NSSortDescriptor(keyPath: \AttachmentDTO.createdAt, ascending: false)
+        request.predicate = .init(format: "url == %@ AND filePath != nil AND filePath != '' AND self != %@", url, row)
+        request.fetchLimit = 5
+        for candidate in fetch(request: request, context: context) {
+            guard let path = candidate.fullFilePath,
+                  FileManager.default.fileExists(atPath: path)
+            else { continue }
+            return path
+        }
+        return nil
+    }
+
     public static func fetchOrCreate(id: AttachmentId, context: NSManagedObjectContext) -> AttachmentDTO {
         if let mo = fetch(id: id, context: context) {
             return mo

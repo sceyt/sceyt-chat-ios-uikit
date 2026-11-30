@@ -409,9 +409,32 @@ extension NSManagedObjectContext: MessageDatabaseSession {
                 }
                 attachmentDTO = attachmentDTO?.map($0)
                 attachmentDTO?.channelId = dto.channelId
+                if let attachmentDTO {
+                    adoptLocalFileOfSameObject(for: attachmentDTO, message: dto)
+                }
                 return attachmentDTO
             })
         return dto
+    }
+
+    /// A new outgoing row that names an already-uploaded object (a forward of an own message:
+    /// `Attachment.Builder(url:)` keeps the url and drops the file) takes the file another row
+    /// of that object has on disk. The uploaded file is stored under a fresh transfer id, not
+    /// the url-derived path `getFilePath` falls back to, so without this the forwarded copy
+    /// showed a download button for a file the device already had.
+    ///
+    /// Only rows inserted by this save and only outgoing messages: a server page of incoming
+    /// messages pays no extra fetch, and a row that already had its chance is not looked up again.
+    func adoptLocalFileOfSameObject(for attachmentDTO: AttachmentDTO, message: MessageDTO) {
+        guard attachmentDTO.isInserted,
+              !message.incoming,
+              (attachmentDTO.filePath ?? "").isEmpty,
+              attachmentDTO.type != "link",
+              let url = attachmentDTO.url, !url.isEmpty,
+              let path = AttachmentDTO.existingLocalFile(ofObjectAt: url, excluding: attachmentDTO, context: self)
+        else { return }
+        attachmentDTO.filePath = path
+        logger.verbose("[AttachmentDTO] new row of message \(message.id)/\(message.tid) reuses the local file of another row of the same object url=\(TransferLog.redact(url))")
     }
     
     @discardableResult
