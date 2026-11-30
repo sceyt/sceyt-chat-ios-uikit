@@ -195,6 +195,8 @@ public final class SyncService: NSObject {
             markersQueue.cancelAllOperations()
             messageDeleteQueue.cancelAllOperations()
             pinQueue.cancelAllOperations()
+            // The outgoing account's downloads must not restart under the incoming session.
+            Components.attachmentTransfer.default.forgetInterruptedDownloads()
         }
     }
 

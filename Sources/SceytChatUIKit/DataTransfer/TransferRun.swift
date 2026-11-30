@@ -258,6 +258,9 @@ final class TransferRun {
         // server stored, so the next upload really starts from nothing.
         let retried = taskInfo.transferType == .upload && error != nil && taskInfo.action != .cancel
         transfer.observers.endProgress(forKey: key, keepingUploadFloor: retried)
+        if taskInfo.transferType == .download {
+            transfer.noteDownloadEnded(taskInfo.attachment, of: taskInfo.message, error: error)
+        }
         // Only this task's attachment: the message's others belong to their own transfers.
         let identity = AttachmentTransfer.transferIdentity(of: taskInfo.attachment)
         let owned = attachments.filter { AttachmentTransfer.transferIdentity(of: $0) == identity }

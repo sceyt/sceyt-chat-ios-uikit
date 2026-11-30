@@ -95,7 +95,8 @@ public final class DatabaseTransferStore: TransferStore {
             if message.id > 0 {
                 dto = MessageDTO.fetch(id: message.id, context: $0)
             }
-            if dto == nil {
+            // A tid of 0 is no tid: it would match any other message without one.
+            if dto == nil, message.tid != 0 {
                 dto = MessageDTO.fetch(tid: message.tid, channelId: Int64(message.channelId), context: $0)
             }
             return dto != nil

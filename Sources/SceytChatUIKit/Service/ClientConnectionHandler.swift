@@ -19,6 +19,9 @@ open class ClientConnectionHandler: NSObject, ChatClientDelegate {
 
     open func chatClient(_ chatClient: ChatClient, didChange state: ConnectionState, error: SceytError?) {
         if state == .connected {
+            // Uploads restart with their message's resend; a download has no message to
+            // resend, so the ones the network cut off are started here.
+            Components.attachmentTransfer.default.resumeInterruptedDownloads()
             if SceytChatUIKit.shared.config.syncChannelsAfterConnect {
                 SyncService.syncChannels()
             } else {

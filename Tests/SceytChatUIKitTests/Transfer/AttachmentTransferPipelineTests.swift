@@ -575,6 +575,138 @@ final class AttachmentTransferPipelineTests: XCTestCase {
         }
     }
 
+    // MARK: - Interrupted downloads resume on reconnect
+
+    /// Stores `message`, so the reconnect finds it.
+    private func store(_ message: ChatMessage) throws {
+        let database = try XCTUnwrap(DataProvider.database as? MockDatabase)
+        try database.syncWrite { context in
+            context.createOrUpdate(message: message.builder.build(), channelId: 100)
+        }
+    }
+
+    /// The first download of each attachment hangs until the network goes; every later one is
+    /// served its object.
+    private func serveAfterAnInterruption(_ remotes: (attachment: ChatMessage.Attachment, object: URL)...) {
+        let objects = Dictionary(uniqueKeysWithValues: remotes.map { ($0.attachment.url ?? "", $0.object) })
+        let started = Locked(Set<String>())
+        transport.onDownload = { request in
+            var first = false
+            started.mutate { first = $0.insert(request.url).inserted }
+            if first {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                return .interrupted(CancellationError())
+            }
+            guard let object = objects[request.url] else { return .failure(URLError(.badURL)) }
+            let staging = self.directory.appendingPathComponent("staging-\(UUID().uuidString)")
+            do {
+                try FileManager.default.copyItem(at: object, to: staging)
+                try DefaultFileTransferProvider.publish(staging, to: request)
+                return .success(request.destinationFile)
+            } catch {
+                return .failure(error)
+            }
+        }
+    }
+
+    /// The network went away mid-download (the device log: a 40 MB file stuck at 11.77 MB after
+    /// the reconnect, until something rebound its cell). The reconnect starts it again, once.
+    func testADownloadTheNetworkInterruptedStartsAgainOnReconnect() throws {
+        transfer.offline = true
+        let remote = try remote(of: try file(size: 300))
+        serveAfterAnInterruption(remote)
+        let message = makeMessage([remote.attachment])
+        try store(message)
+        let ended = Locked(false)
+        transfer.downloadMessageAttachments(message: message, attachments: [remote.attachment]) { _, _ in ended.wrapped = true }
+        XCTAssertTrue(waitUntil { self.transport.downloads.count == 1 })
+
+        session.interruptTransfers(error: URLError(.networkConnectionLost))
+        XCTAssertTrue(waitUntil { ended.wrapped })
+        XCTAssertEqual(remote.attachment.status, .pending)
+
+        transfer.offline = false
+        transfer.resumeInterruptedDownloads()
+        XCTAssertTrue(waitUntil { self.transport.downloads.count == 2 }, "the reconnect starts it again")
+        XCTAssertTrue(waitUntil { remote.attachment.status == .done }, "\(remote.attachment.status)")
+
+        transfer.resumeInterruptedDownloads()
+        _ = waitUntil(timeout: 0.3) { false }
+        XCTAssertEqual(transport.downloads.count, 2, "a resumed download is not started a second time")
+    }
+
+    /// A connectivity error that lands after the client reconnected has no connect left to
+    /// restart it: it restarts by itself after a short wait.
+    func testADownloadInterruptedWhileConnectedStartsAgainByItself() throws {
+        transfer.offline = false
+        transfer.interruptedDownloadRestartDelay = 0.05
+        let remote = try remote(of: try file(size: 300))
+        serveAfterAnInterruption(remote)
+        let message = makeMessage([remote.attachment])
+        try store(message)
+        transfer.downloadMessageAttachments(message: message, attachments: [remote.attachment])
+        XCTAssertTrue(waitUntil { self.transport.downloads.count == 1 })
+
+        session.interruptTransfers(error: URLError(.networkConnectionLost))
+
+        XCTAssertTrue(waitUntil { self.transport.downloads.count == 2 }, "restarted without a reconnect")
+        XCTAssertTrue(waitUntil { remote.attachment.status == .done }, "\(remote.attachment.status)")
+    }
+
+    /// Only an interruption is resumed: a refused download keeps its retry arrow, a download
+    /// whose message is gone is dropped, and one forgotten on an account switch stays put.
+    func testOnlyAnInterruptedDownloadOfAStoredMessageStartsAgain() throws {
+        transfer.offline = true
+        let refused = try remote(of: try file(size: 300))
+        transport.onDownload = { _ in .failure(URLError(.badServerResponse)) }
+        try store(makeMessage([refused.attachment]))
+        XCTAssertTrue(download(refused.attachment).finished)
+        XCTAssertEqual(refused.attachment.status, .failedDownloading)
+
+        // Interrupted together: one of a stored message, one of a message that is gone.
+        let kept = try remote(of: try file(size: 300))
+        let orphan = try remote(of: try file(size: 300))
+        serveAfterAnInterruption(kept, orphan)
+        let keptMessage = makeMessage([kept.attachment])
+        try store(keptMessage)
+        let orphanMessage = ChatMessage(id: 903, channelId: 100, attachments: [orphan.attachment], user: ChatUser(id: "u1"))
+        let ended = Locked(0)
+        transfer.downloadMessageAttachments(message: keptMessage, attachments: [kept.attachment]) { _, _ in ended.mutate { $0 += 1 } }
+        transfer.downloadMessageAttachments(message: orphanMessage, attachments: [orphan.attachment]) { _, _ in ended.mutate { $0 += 1 } }
+        XCTAssertTrue(waitUntil { self.transport.downloads.count == 3 })
+        session.interruptTransfers(error: URLError(.networkConnectionLost))
+        XCTAssertTrue(waitUntil { ended.wrapped == 2 })
+        XCTAssertEqual(orphan.attachment.status, .pending)
+
+        transfer.offline = false
+        transfer.resumeInterruptedDownloads()
+        XCTAssertTrue(waitUntil { kept.attachment.status == .done }, "the stored one restarts: \(kept.attachment.status)")
+        _ = waitUntil(timeout: 0.3) { false }
+        XCTAssertEqual(transport.downloads.map(\.url).filter { $0 == orphan.attachment.url }.count, 1, "the deleted message's download does not start again")
+        XCTAssertEqual(transport.downloads.map(\.url).filter { $0 == refused.attachment.url }.count, 1, "the refused download does not start again")
+        XCTAssertEqual(refused.attachment.status, .failedDownloading)
+    }
+
+    /// An account switch forgets the outgoing account's interrupted downloads.
+    func testForgottenInterruptedDownloadsDoNotStartAgain() throws {
+        transfer.offline = true
+        let remote = try remote(of: try file(size: 300))
+        serveAfterAnInterruption(remote)
+        let message = makeMessage([remote.attachment])
+        try store(message)
+        let ended = Locked(false)
+        transfer.downloadMessageAttachments(message: message, attachments: [remote.attachment]) { _, _ in ended.wrapped = true }
+        XCTAssertTrue(waitUntil { self.transport.downloads.count == 1 })
+        session.interruptTransfers(error: URLError(.networkConnectionLost))
+        XCTAssertTrue(waitUntil { ended.wrapped })
+
+        transfer.forgetInterruptedDownloads()
+        transfer.offline = false
+        transfer.resumeInterruptedDownloads()
+        _ = waitUntil(timeout: 0.3) { false }
+        XCTAssertEqual(transport.downloads.count, 1)
+    }
+
     /// A pause stops the upload without ending it, and a resume sends it.
     func testAPausedUploadStillResumes() throws {
         transfer.offline = false

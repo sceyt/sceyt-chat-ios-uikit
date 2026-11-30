@@ -289,6 +289,92 @@ open class AttachmentTransfer: DataProvider, @unchecked Sendable {
         }
     }
 
+    /// A download the network cut off, waiting for the reconnect.
+    struct InterruptedDownload {
+        let message: ChatMessage
+        let attachment: ChatMessage.Attachment
+    }
+
+    /// Downloads the network cut off, by transfer key. An interrupted download is `.pending`,
+    /// which a bind of its message starts again, but a cell already on screen is not bound
+    /// again when the connection comes back: without this it waits until something else
+    /// reloads the row.
+    private let interruptedDownloads = Atomic(wrappedValue: [String: InterruptedDownload]())
+    /// Restarts made while connected, by transfer key: a connectivity error that lands after
+    /// the reconnect has no connect left to restart it. Capped, and reset on every connect.
+    private let onlineRestarts = Atomic(wrappedValue: [String: Int]())
+    public var interruptedDownloadMaxOnlineRestarts = 3
+    /// The wait before an online restart, times the restarts already made.
+    public var interruptedDownloadRestartDelay: TimeInterval = 2
+
+    /// Remembers a download that ended `.pending` (interrupted, or a connectivity error) for
+    /// `resumeInterruptedDownloads`; any other end forgets it. One that ends so while the
+    /// client is connected is restarted after a short wait.
+    func noteDownloadEnded(_ attachment: ChatMessage.Attachment, of message: ChatMessage, error: Error?) {
+        let key = Self.key(message: message, attachment: attachment)
+        let interrupted = error != nil && attachment.status == .pending
+        interruptedDownloads.mutate { downloads in
+            downloads[key] = interrupted ? InterruptedDownload(message: message, attachment: attachment) : nil
+        }
+        guard interrupted else {
+            onlineRestarts.mutate { $0[key] = nil }
+            return
+        }
+        guard !isDeviceOffline else { return }
+        var restarts = 0
+        onlineRestarts.mutate { counts in
+            restarts = counts[key, default: 0]
+            if restarts < interruptedDownloadMaxOnlineRestarts {
+                counts[key] = restarts + 1
+            }
+        }
+        guard restarts < interruptedDownloadMaxOnlineRestarts else { return }
+        let delay = interruptedDownloadRestartDelay * Double(restarts + 1)
+        tasksQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.isDeviceOffline else { return }
+            self.restartInterruptedDownloads(keys: [key])
+        }
+    }
+
+    /// Starts again every download the network cut off. Called when the client connects.
+    open func resumeInterruptedDownloads() {
+        onlineRestarts.mutate { $0.removeAll() }
+        onQueue {
+            self.restartInterruptedDownloads(keys: nil)
+        }
+    }
+
+    /// Forgets every interrupted download: the account they belong to is gone.
+    open func forgetInterruptedDownloads() {
+        interruptedDownloads.mutate { $0.removeAll() }
+        onlineRestarts.mutate { $0.removeAll() }
+    }
+
+    /// Restarts the interrupted downloads under `keys` (all when nil). One whose message is
+    /// gone, or that left `.pending` in the meantime, is dropped; one a bind already restarted
+    /// or finished is skipped by `startDownloads` (a running task, a file on disk).
+    private func restartInterruptedDownloads(keys: Set<String>?) {
+        var downloads = [InterruptedDownload]()
+        interruptedDownloads.mutate { stored in
+            for (key, download) in stored where keys?.contains(key) ?? true {
+                downloads.append(download)
+                stored[key] = nil
+            }
+        }
+        guard !downloads.isEmpty else { return }
+        logger.info("[Attachment] restarting \(downloads.count) interrupted download(s)")
+        for download in downloads {
+            store.messageExists(download.message) { exists in
+                guard exists else { return }
+                // Back on the transfer queue: it is the one that writes the status.
+                self.onQueue {
+                    guard download.attachment.status == .pending else { return }
+                    self.startDownloads(message: download.message, attachments: [download.attachment], completion: nil)
+                }
+            }
+        }
+    }
+
     
     /// - Parameters:
     ///   - reason: who asked (a screen's button), for the log: a pause nobody remembers asking
