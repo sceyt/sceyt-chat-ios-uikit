@@ -68,15 +68,25 @@ public struct PinnedMessage {
     /// This is what makes the banner work offline: it is built from the pin row's own
     /// columns, never from a `MessageDTO`, so it still renders after the message has been
     /// evicted or was never fetched.
+    ///
+    /// The pinned-messages list draws this as a full bubble, so direction and delivery status
+    /// must be set: left to `ChatMessage`'s defaults (`incoming: false`, `.pending`) every
+    /// never-fetched pin showed as the user's own unsent message, clock icon included. The
+    /// snapshot stores no delivery status, so a pin with a server id shows as `.sent`, the
+    /// least a message the server knows about can be.
     public var previewMessage: ChatMessage {
-        ChatMessage(
+        let currentUserId = SceytChatUIKit.shared.currentUserId
+        let incoming = sender.map { $0.id != currentUserId } ?? true
+        return ChatMessage(
             id: messageId,
             tid: messageTid,
             channelId: channelId,
             body: body,
             type: messageType,
             createdAt: messageCreatedAt ?? Date(),
+            incoming: incoming,
             state: messageState,
+            deliveryStatus: isPending ? .pending : .sent,
             attachments: attachment.map {
                 [ChatMessage.Attachment(
                     id: 0,
@@ -92,7 +102,8 @@ public struct PinnedMessage {
                     createdAt: messageCreatedAt ?? Date()
                 )]
             },
-            user: sender
+            user: sender,
+            pinDetails: PinDetails(isPinned: true, pinnedUntil: pinnedUntil)
         )
     }
 
